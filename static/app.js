@@ -11,10 +11,11 @@
   const state = {
     config: null,
     teamMap: {},
+    staticMode: false,
     token: getOrCreateToken(),
     name: localStorage.getItem(NAME_KEY) || "",
     muted: localStorage.getItem(MUTE_KEY) === "1",
-    route: window.location.pathname,
+    route: "/",
     // Setup form state
     setupTeam: null,
     setupPool: 0,
@@ -151,8 +152,21 @@
     if (btn) btn.textContent = state.muted ? "🔇" : "🔊";
   }
 
-  // ---- API helper ---------------------------------------------------------
+  // ---- API helper (automatically uses LocalAuctionEngine on GitHub Pages) -
   async function api(path, opts = {}) {
+    if (state.staticMode && window.LocalAuctionEngine) {
+      const eng = window.LocalAuctionEngine;
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      if (path === "/api/config") return eng.getConfig();
+      if (path === "/api/rooms" && opts.method === "POST") return eng.createRoom(body);
+      const mState = path.match(/^\/api\/rooms\/([^/]+)\/state\?token=(.*)$/);
+      if (mState) return eng.getState(decodeURIComponent(mState[1]), decodeURIComponent(mState[2]));
+      const mAct = path.match(/^\/api\/rooms\/([^/]+)\/([^/?]+)$/);
+      if (mAct && opts.method === "POST") {
+        return eng.action(decodeURIComponent(mAct[1]), mAct[2], body);
+      }
+      throw new Error("Unsupported static endpoint: " + path);
+    }
     const res = await fetch(path, {
       ...opts,
       headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
@@ -162,8 +176,31 @@
     return data;
   }
 
-  // ---- Router -------------------------------------------------------------
+  // ---- Router (History API on server, Hash routing on GitHub Pages) ------
+  function readCurrentRoute() {
+    if (state.staticMode) {
+      const h = window.location.hash.replace(/^#/, "");
+      return h.startsWith("/") ? h : "/";
+    }
+    return window.location.pathname || "/";
+  }
+
+  function makeInviteUrl(code) {
+    if (state.staticMode) {
+      const base = window.location.href.split("#")[0];
+      return `${base}#/room/${code}`;
+    }
+    return `${window.location.origin}/room/${code}`;
+  }
+
   function navigate(path, replace = false) {
+    if (state.staticMode) {
+      const target = `#${path}`;
+      if (replace) history.replaceState({}, "", target);
+      else window.location.hash = target;
+      handleRoute(path);
+      return;
+    }
     if (replace) history.replaceState({}, "", path);
     else history.pushState({}, "", path);
     handleRoute(path);
@@ -1235,7 +1272,7 @@
     const copyLinkBtn = document.getElementById("copyLinkBtn");
     if (copyLinkBtn && state.snap) {
       copyLinkBtn.onclick = () => {
-        const url = `${window.location.origin}/room/${state.snap.code}`;
+        const url = makeInviteUrl(state.snap.code);
         navigator.clipboard?.writeText(url);
         showToast("Invite link copied!", "success");
       };
@@ -1376,16 +1413,32 @@
     }
   });
 
-  window.addEventListener("popstate", () => handleRoute(window.location.pathname));
+  window.addEventListener("popstate", () => handleRoute(readCurrentRoute()));
+  window.addEventListener("hashchange", () => {
+    if (state.staticMode) handleRoute(readCurrentRoute());
+  });
 
   // ---- Boot --------------------------------------------------------------
   async function boot() {
     updateSoundBtn();
+    const forceStatic = window.location.hostname.endsWith("github.io") || window.location.protocol === "file:";
     try {
-      const cfg = await api("/api/config");
+      let cfg;
+      if (forceStatic && window.LocalAuctionEngine) {
+        state.staticMode = true;
+        cfg = window.LocalAuctionEngine.getConfig();
+      } else {
+        try {
+          cfg = await api("/api/config");
+        } catch (err) {
+          if (!window.LocalAuctionEngine) throw err;
+          state.staticMode = true;
+          cfg = window.LocalAuctionEngine.getConfig();
+        }
+      }
       state.config = cfg;
       state.teamMap = Object.fromEntries(cfg.teams.map((t) => [t.code, t]));
-      handleRoute(window.location.pathname);
+      handleRoute(readCurrentRoute());
     } catch (err) {
       document.getElementById("app").innerHTML = `
         <main class="container-narrow" style="text-align:center;padding-top:80px">
